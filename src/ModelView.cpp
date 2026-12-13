@@ -25,6 +25,7 @@
 #include <QWheelEvent>
 #include <QtMath>
 
+#include <assimp/DefaultIOSystem.h>
 #include <assimp/Importer.hpp>
 #include <assimp/material.h>
 #include <assimp/metadata.h>
@@ -40,6 +41,71 @@
 namespace Farman {
 
 namespace {
+
+// Windows でデバイスを指す名前 (CON / NUL / COM1 など。拡張子付きも)。
+bool isWindowsDeviceName(const QString& fileName) {
+  QString stem = fileName.left(fileName.indexOf('.') < 0 ? fileName.size() : fileName.indexOf('.'));
+  stem         = stem.trimmed().toUpper();
+  static const QStringList kDevices = {QStringLiteral("CON"), QStringLiteral("PRN"),
+                                       QStringLiteral("AUX"), QStringLiteral("NUL")};
+  if (kDevices.contains(stem)) return true;
+  return stem.size() == 4 && (stem.startsWith(QLatin1String("COM")) || stem.startsWith(QLatin1String("LPT")))
+      && stem.at(3).isDigit();
+}
+
+// path (の実体) が root (の実体) の配下か。シンボリックリンクを辿った先で判定する。
+bool isInsideDir(const QString& path, const QString& rootCanonical) {
+  if (rootCanonical.isEmpty()) return false;
+  const QFileInfo fi(path);
+  const QString   real = fi.exists() ? fi.canonicalFilePath()
+                                     : QFileInfo(fi.absolutePath()).canonicalFilePath() + '/' + fi.fileName();
+  return real.startsWith(rootCanonical + '/');
+}
+
+// Assimp が自分で開くファイル (OBJ の mtllib、glTF の外部 .bin / 画像など) を、
+// モデルのフォルダ配下の通常ファイルだけに限る IOSystem。既定の IOSystem は
+// 記録されたパスをそのまま開くため、`../../` でモデルの外を読まれたり、Windows で
+// UNC (`\\host\share`) を開いて SMB 接続 (NTLM 認証情報の送信) が起きたりする。
+class ConfinedIOSystem : public Assimp::IOSystem {
+ public:
+  explicit ConfinedIOSystem(const QString& modelPath)
+      : m_root(QFileInfo(QFileInfo(modelPath).absolutePath()).canonicalFilePath()) {}
+
+  bool Exists(const char* file) const override { return allowed(file) && m_default.Exists(file); }
+  char getOsSeparator() const override { return m_default.getOsSeparator(); }
+  Assimp::IOStream* Open(const char* file, const char* mode = "rb") override {
+    // 読み取りだけ許す。
+    const QByteArray m(mode ? mode : "");
+    if (m.contains('w') || m.contains('a') || m.contains('+')) return nullptr;
+    if (!allowed(file)) return nullptr;
+    return m_default.Open(file, mode);
+  }
+  void Close(Assimp::IOStream* stream) override { m_default.Close(stream); }
+  bool ComparePaths(const char* one, const char* second) const override {
+    return m_default.ComparePaths(one, second);
+  }
+
+ private:
+  bool allowed(const char* file) const {
+    if (!file) return false;
+    QString p = QString::fromUtf8(file);
+    p.replace('\\', '/');
+    if (p.isEmpty() || p.startsWith(QLatin1String("//"))) return false;  // UNC
+    // ドライブ指定 (`C:/`) 以外の `:` (ADS・ドライブ相対・URL) は拒否する。
+    const int colon = p.indexOf(':');
+    if (colon >= 0 && !(colon == 1 && p.size() > 2 && p.at(2) == '/' && p.at(0).isLetter())) {
+      return false;
+    }
+    if (p.contains(QChar(0))) return false;
+    const QFileInfo fi(p);
+    if (isWindowsDeviceName(fi.fileName())) return false;
+    if (fi.exists() && !fi.isFile()) return false;  // FIFO・デバイス・ディレクトリは開かない
+    return isInsideDir(fi.absoluteFilePath(), m_root);
+  }
+
+  QString                       m_root;  // モデルのあるフォルダの実体パス
+  mutable Assimp::DefaultIOSystem m_default;
+};
 
 const char* kVertexShader = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
@@ -61,11 +127,13 @@ void main() {
   vec4 pos = vec4(aPos, 1.0);
   vec3 nrm = aNormal;
   float wsum = aWeights.x + aWeights.y + aWeights.z + aWeights.w;
+  // ボーン ID は配列の範囲に収める (範囲外の添字は未定義動作)。
+  ivec4 bid = clamp(ivec4(aBoneIDs), ivec4(0), ivec4(MAX_BONES - 1));
   if (uSkinned && wsum > 0.0001) {
-    mat4 skin = aWeights.x * uBones[int(aBoneIDs.x)] +
-                aWeights.y * uBones[int(aBoneIDs.y)] +
-                aWeights.z * uBones[int(aBoneIDs.z)] +
-                aWeights.w * uBones[int(aBoneIDs.w)];
+    mat4 skin = aWeights.x * uBones[bid.x] +
+                aWeights.y * uBones[bid.y] +
+                aWeights.z * uBones[bid.z] +
+                aWeights.w * uBones[bid.w];
     pos = skin * pos;
     nrm = mat3(skin) * aNormal;
   }
@@ -73,8 +141,8 @@ void main() {
   vUV = aUV;
   vHi = 0.0;
   if (uHiBoneOn) {
-    vHi = clamp(aWeights.x * uHiBone[int(aBoneIDs.x)] + aWeights.y * uHiBone[int(aBoneIDs.y)] +
-                aWeights.z * uHiBone[int(aBoneIDs.z)] + aWeights.w * uHiBone[int(aBoneIDs.w)], 0.0, 1.0);
+    vHi = clamp(aWeights.x * uHiBone[bid.x] + aWeights.y * uHiBone[bid.y] +
+                aWeights.z * uHiBone[bid.z] + aWeights.w * uHiBone[bid.w], 0.0, 1.0);
   }
   gl_Position = uMVP * pos;
 }
@@ -144,6 +212,7 @@ int nodeIntMeta(const aiNode* n, const char* key, int fallback) {
   for (unsigned int i = 0; i < n->mMetaData->mNumProperties; ++i) {
     if (n->mMetaData->mKeys[i] != aiString(key)) continue;
     const aiMetadataEntry& e = n->mMetaData->mValues[i];
+    if (!e.mData) return fallback;
     switch (e.mType) {
       case AI_INT32:  return *static_cast<int32_t*>(e.mData);
       case AI_UINT32: return int(*static_cast<uint32_t*>(e.mData));
@@ -208,7 +277,8 @@ QString resolveTexturePath(const QString& fbxPath, const QString& recorded) {
   // ファイル名部分。ドライブ指定 (`C:tex.png`) の `:` より前も落とす。
   QString base = rec.mid(rec.lastIndexOf('/') + 1);
   base = base.mid(base.lastIndexOf(':') + 1);
-  if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")) {
+  if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")
+      || isWindowsDeviceName(base)) {
     return QString();
   }
 
@@ -219,8 +289,15 @@ QString resolveTexturePath(const QString& fbxPath, const QString& recorded) {
   if (!unsafeRec && rec != base) candidates << dir.absoluteFilePath(rec);
   candidates << dir.absoluteFilePath(base) << dir.absoluteFilePath("textures/" + base)
              << dir.absoluteFilePath("../textures/" + base);
+  // 候補の実体はモデルのフォルダか、その親の textures/ の配下に限る (隣に
+  // 置かれたシンボリックリンクを辿って任意のファイルを読まないように)。
+  const QString root       = QFileInfo(dir.absolutePath()).canonicalFilePath();
+  const QString parentTex  = QFileInfo(dir.absoluteFilePath("../textures")).canonicalFilePath();
   for (const QString& c : candidates) {
-    if (QFileInfo::exists(c)) return QFileInfo(c).absoluteFilePath();
+    const QFileInfo fi(c);
+    if (!fi.exists() || !fi.isFile()) continue;
+    if (!isInsideDir(c, root) && !isInsideDir(c, parentTex)) continue;
+    return fi.absoluteFilePath();
   }
   return QString();
 }
@@ -324,6 +401,8 @@ bool ModelView::loadModel(const QString& path, QString* error) {
   }
 
   Assimp::Importer importer;
+  // Assimp 自身が開く外部ファイルも、モデルのフォルダ配下に閉じ込める。
+  importer.SetIOHandler(new ConfinedIOSystem(path));  // 所有権は importer に移る
   // ValidateDataStructure: インデックス (面・ボーンの頂点 ID など) が範囲内かを
   // Assimp 側でも検査させる。下の読み出しでも個別に範囲を確かめる。
   const unsigned int flags = aiProcess_Triangulate | aiProcess_GenSmoothNormals |
@@ -678,13 +757,16 @@ bool ModelView::loadModel(const QString& path, QString* error) {
             break;
           }
         }
-        if (id < 0) {
+        if (id < 0 && m_boneOffset.size() < 128) {  // シェーダの MAX_BONES
           id = int(m_boneOffset.size());
           ids.push_back(id);
           m_boneOffset.push_back(offset);
           auto found = nodeIndex.find(name);
           m_boneNode.push_back(found == nodeIndex.end() ? -1 : found->second);
         }
+        // シェーダの上限 (MAX_BONES) を超えたボーンは ID を割り当てられないので
+        // ウェイトを捨てる (範囲外の ID は uBones[] の範囲外読みになる)。
+        if (id < 0) continue;
         for (unsigned int w = 0; w < bone->mNumWeights; ++w) {
           const unsigned int v  = bone->mWeights[w].mVertexId;
           const float        wt = bone->mWeights[w].mWeight;
@@ -748,7 +830,7 @@ bool ModelView::loadModel(const QString& path, QString* error) {
       SubMesh sm;
       sm.indexOffset = subStart;
       sm.indexCount  = int(indices.size()) - subStart;
-      sm.material    = std::min<int>(mesh->mMaterialIndex, int(m_materials.size()) - 1);
+      sm.material    = mesh->mMaterialIndex < m_materials.size() ? int(mesh->mMaterialIndex) : 0;
       sm.node        = int(ni);
       if (sm.indexCount > 0) m_submeshes.push_back(sm);
     }  // for mr (ノードが参照するメッシュ)

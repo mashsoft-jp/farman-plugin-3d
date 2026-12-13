@@ -32,7 +32,7 @@ env:
   # farman 本体 (.github/workflows/release.yml の QT_VERSION) と揃えること。
   QT_VERSION: 6.10.3
   # assimp は farman 本体の Homebrew 版に合わせる (upstream タグ)。
-  ASSIMP_VERSION: v6.0.4
+  ASSIMP_VERSION: v6.0.6
   BUILD_TYPE: Release
 
 jobs:
@@ -88,7 +88,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/assimp-install
-          key: assimp-${{ env.ASSIMP_VERSION }}-${{ runner.os }}-static-v3
+          key: assimp-${{ env.ASSIMP_VERSION }}-${{ runner.os }}-static-v4
 
       - name: Build assimp (static, Unix)
         if: runner.os != 'Windows' && steps.cache-assimp.outputs.cache-hit != 'true'
