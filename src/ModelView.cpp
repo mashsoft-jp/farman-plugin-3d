@@ -1,5 +1,7 @@
 #include "ModelView.h"
 
+#include <climits>
+
 #include <QCheckBox>
 #include <QDir>
 #include <QFileInfo>
@@ -191,17 +193,32 @@ QMatrix4x4 composeGlobal(const QMatrix4x4& parent, const QMatrix4x4& local, bool
   return g;
 }
 
-// 外部テクスチャの実ファイルを探す。FBX には Windows 絶対パスが記録されている
-// ことが多いため、記録パスそのもの → FBX と同じ場所 → ファイル名だけ → textures/
-// サブフォルダ、の順に候補を当たって最初に存在したものの絶対パスを返す。
+// 外部テクスチャの実ファイルを探す。FBX と同じ場所からの相対パス → FBX と同じ
+// 場所のファイル名だけ → textures/ サブフォルダ、の順に候補を当たって最初に
+// 存在したものの絶対パスを返す。
+//
+// 記録パスはモデルファイルの中身 (= 信頼できない) なので、そのままは開かない。
+// 絶対パス・UNC (`\\host\share\x.png`)・ドライブ指定・`..` を含むものは、
+// ファイル名だけを取り出してモデルの近くでだけ探す。以前は記録パスを最初に
+// 試していたため、Windows では細工したモデルを開いただけで UNC 先へ SMB 接続
+// (NTLM 認証情報の送信) が起き、任意のローカル画像も読めた。
 QString resolveTexturePath(const QString& fbxPath, const QString& recorded) {
   QString rec = recorded;
   rec.replace('\\', '/');  // Windows 区切りを正規化
-  const QDir        dir(QFileInfo(fbxPath).absolutePath());
-  const QString     base = QFileInfo(rec).fileName();
-  const QStringList candidates = {rec, dir.absoluteFilePath(rec), dir.absoluteFilePath(base),
-                                  dir.absoluteFilePath("textures/" + base),
-                                  dir.absoluteFilePath("../textures/" + base)};
+  // ファイル名部分。ドライブ指定 (`C:tex.png`) の `:` より前も落とす。
+  QString base = rec.mid(rec.lastIndexOf('/') + 1);
+  base = base.mid(base.lastIndexOf(':') + 1);
+  if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")) {
+    return QString();
+  }
+
+  const bool unsafeRec = rec.startsWith('/') || rec.contains(':') || rec.contains(QChar(0))
+                      || rec.split('/').contains(QStringLiteral(".."));
+  const QDir  dir(QFileInfo(fbxPath).absolutePath());
+  QStringList candidates;
+  if (!unsafeRec && rec != base) candidates << dir.absoluteFilePath(rec);
+  candidates << dir.absoluteFilePath(base) << dir.absoluteFilePath("textures/" + base)
+             << dir.absoluteFilePath("../textures/" + base);
   for (const QString& c : candidates) {
     if (QFileInfo::exists(c)) return QFileInfo(c).absoluteFilePath();
   }
@@ -299,10 +316,19 @@ QStringList ModelView::unresolvedTexturePaths() const {
 //   アニメーションチャンネル → スケルトン事前計算 → AABB/自動フィット。
 // aiProcess_PreTransformVertices は使わない (ボーン情報が壊れるため)。
 bool ModelView::loadModel(const QString& path, QString* error) {
+  // 極端に大きいファイルは読まない (GUI スレッドで同期に読むため)。
+  constexpr qint64 kMaxFileBytes = qint64(1) << 30;  // 1 GiB
+  if (QFileInfo(path).size() > kMaxFileBytes) {
+    if (error) *error = QStringLiteral("ファイルが大きすぎます (1 GiB まで)");
+    return false;
+  }
+
   Assimp::Importer importer;
+  // ValidateDataStructure: インデックス (面・ボーンの頂点 ID など) が範囲内かを
+  // Assimp 側でも検査させる。下の読み出しでも個別に範囲を確かめる。
   const unsigned int flags = aiProcess_Triangulate | aiProcess_GenSmoothNormals |
                              aiProcess_JoinIdenticalVertices | aiProcess_LimitBoneWeights |
-                             aiProcess_ImproveCacheLocality;
+                             aiProcess_ImproveCacheLocality | aiProcess_ValidateDataStructure;
   const aiScene* scene = importer.ReadFile(path.toUtf8().constData(), flags);
   if (!scene || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !scene->mRootNode) {
     if (error) {
@@ -477,10 +503,15 @@ bool ModelView::loadModel(const QString& path, QString* error) {
         const int idx = out.recordedPath.mid(1).toInt();
         if (idx >= 0 && idx < int(scene->mNumTextures)) {
           const aiTexture* t = scene->mTextures[idx];
-          if (t->mHeight == 0) {
+          constexpr unsigned int kMaxTexSide = 16384;
+          if (!t->pcData) {
+            // データ無し: 読まない
+          } else if (t->mHeight == 0) {
             // 圧縮済み (PNG/JPEG 等) が丸ごと入っている。mWidth はバイト長。
-            out.image.loadFromData(reinterpret_cast<const uchar*>(t->pcData), int(t->mWidth));
-          } else {
+            if (t->mWidth > 0 && t->mWidth <= unsigned(INT_MAX)) {
+              out.image.loadFromData(reinterpret_cast<const uchar*>(t->pcData), int(t->mWidth));
+            }
+          } else if (t->mWidth <= kMaxTexSide && t->mHeight <= kMaxTexSide) {
             // 非圧縮の生 BGRA ピクセル (mWidth x mHeight)。QImage は ARGB 順なので
             // rgbSwapped() で並べ替え、pcData の寿命に依存しないよう copy() する。
             out.image = QImage(reinterpret_cast<const uchar*>(t->pcData), int(t->mWidth),
@@ -657,6 +688,8 @@ bool ModelView::loadModel(const QString& path, QString* error) {
         for (unsigned int w = 0; w < bone->mNumWeights; ++w) {
           const unsigned int v  = bone->mWeights[w].mVertexId;
           const float        wt = bone->mWeights[w].mWeight;
+          // 頂点 ID はファイルの中身なので範囲を確かめる (配列は mNumVertices 要素)。
+          if (v >= mesh->mNumVertices) continue;
           if (cnt[v] < 4) {
             vid[v][cnt[v]] = float(id);
             vwt[v][cnt[v]] = wt;
@@ -690,6 +723,11 @@ bool ModelView::loadModel(const QString& path, QString* error) {
       for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
         const aiFace& face = mesh->mFaces[f];
         if (face.mNumIndices != 3) continue;
+        // 範囲外のインデックスは GPU 側の範囲外読みになるので、その面ごと捨てる。
+        if (face.mIndices[0] >= mesh->mNumVertices || face.mIndices[1] >= mesh->mNumVertices
+            || face.mIndices[2] >= mesh->mNumVertices) {
+          continue;
+        }
         indices.push_back(base + face.mIndices[0]);
         indices.push_back(base + face.mIndices[mirror ? 2 : 1]);
         indices.push_back(base + face.mIndices[mirror ? 1 : 2]);
